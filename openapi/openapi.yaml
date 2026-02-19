@@ -1,0 +1,273 @@
+openapi: 3.1.0
+info:
+  title: Research Knowledge Hub API
+  version: 1.0.0-draft
+  description: Core API contract for White Rivers Media Research Knowledge Hub MVP.
+servers:
+  - url: https://api.example.com
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    IngestRequest:
+      type: object
+      required: [content_type, raw_content]
+      properties:
+        content_type:
+          type: string
+          enum: [url, pdf, image, text]
+        raw_content:
+          type: string
+        source_title:
+          type: string
+          nullable: true
+    NoteStatus:
+      type: object
+      required: [id, processing_status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        processing_status:
+          type: string
+          enum: [pending, processing, complete, failed]
+    ThemeInput:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+    Note:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        summary:
+          type: string
+        source_title:
+          type: string
+        is_shared:
+          type: boolean
+paths:
+  /api/notes/ingest:
+    post:
+      summary: Ingest one note item and trigger async pipeline
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IngestRequest'
+      responses:
+        '202':
+          description: Accepted for processing
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NoteStatus'
+  /api/notes/ingest/batch:
+    post:
+      summary: Ingest multiple note items
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/IngestRequest'
+      responses:
+        '202':
+          description: Accepted for processing
+  /api/notes/{id}/status:
+    get:
+      summary: Get processing status for a note
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Current status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NoteStatus'
+  /api/notes:
+    get:
+      summary: List notes for current user
+      parameters:
+        - in: query
+          name: theme
+          schema:
+            type: string
+        - in: query
+          name: search
+          schema:
+            type: string
+        - in: query
+          name: is_shared
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: Notes list
+  /api/notes/{id}:
+    get:
+      summary: Get one note with themes and relations
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Note detail
+    patch:
+      summary: Update note summary, sharing, or themes
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Updated note
+    delete:
+      summary: Soft delete note
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Deleted
+  /api/notes/{id}/confirm-themes:
+    post:
+      summary: Confirm or edit AI suggested themes
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [themes]
+              properties:
+                themes:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/ThemeInput'
+      responses:
+        '200':
+          description: Themes confirmed
+  /api/notes/{id}/share:
+    post:
+      summary: Share note to team layer
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Note shared
+  /api/themes:
+    get:
+      summary: List themes with note counts
+      responses:
+        '200':
+          description: Theme list
+    post:
+      summary: Create manual theme
+      responses:
+        '201':
+          description: Theme created
+  /api/themes/{id}:
+    patch:
+      summary: Rename/edit/merge theme
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Theme updated
+  /api/search:
+    get:
+      summary: Hybrid keyword + semantic search
+      parameters:
+        - in: query
+          name: q
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Ranked note results
+  /api/notes/{id}/related:
+    get:
+      summary: Get related notes
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Related notes list
+  /api/team/notes:
+    get:
+      summary: Browse shared team notes
+      responses:
+        '200':
+          description: Team notes
+  /api/team/themes:
+    get:
+      summary: Team-scoped themes with aggregates
+      responses:
+        '200':
+          description: Team themes
+  /api/team/activity:
+    get:
+      summary: Recent team activity feed
+      responses:
+        '200':
+          description: Team activity
