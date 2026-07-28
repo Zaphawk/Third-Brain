@@ -1,0 +1,2 @@
+# Optional dependencies for future FastAPI implementation.
+# Current runnable prototype uses only Python standard library.
