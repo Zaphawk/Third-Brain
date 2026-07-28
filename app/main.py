@@ -10,6 +10,18 @@ from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 
+ALLOWED_CONTENT_TYPES = frozenset({"url", "pdf", "image", "text"})
+MAX_JSON_BODY_BYTES = 1_048_576
+MAX_BATCH_ITEMS = 100
+
+
+class ClientInputError(ValueError):
+    def __init__(self, detail: str, status: HTTPStatus = HTTPStatus.BAD_REQUEST) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.status = status
+
+
 @dataclass
 class Theme:
     name: str
@@ -39,11 +51,13 @@ def now_iso() -> str:
 
 
 def json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict | list | None = None) -> None:
+    body = b"" if payload is None else json.dumps(payload).encode("utf-8")
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
-    if payload is not None:
-        handler.wfile.write(json.dumps(payload).encode("utf-8"))
+    if body:
+        handler.wfile.write(body)
 
 
 def note_to_dict(note: Note) -> dict:
@@ -52,11 +66,110 @@ def note_to_dict(note: Note) -> dict:
     return payload
 
 
+def validate_ingest_item(item: object, field: str = "body") -> dict:
+    if not isinstance(item, dict):
+        raise ClientInputError(f"{field} must be an object")
+
+    content_type = item.get("content_type")
+    if content_type not in ALLOWED_CONTENT_TYPES:
+        raise ClientInputError(f"{field}.content_type is invalid")
+
+    raw_content = item.get("raw_content")
+    if not isinstance(raw_content, str) or not raw_content.strip():
+        raise ClientInputError(f"{field}.raw_content is required")
+
+    source_title = item.get("source_title")
+    if source_title is not None and not isinstance(source_title, str):
+        raise ClientInputError(f"{field}.source_title must be a string or null")
+
+    return {
+        "content_type": content_type,
+        "raw_content": raw_content,
+        "source_title": source_title,
+    }
+
+
+def validate_batch(body: dict) -> List[dict]:
+    items = body.get("items")
+    if not isinstance(items, list):
+        raise ClientInputError("body.items must be an array")
+    if not items:
+        raise ClientInputError("body.items must contain at least one item")
+    if len(items) > MAX_BATCH_ITEMS:
+        raise ClientInputError(
+            f"body.items cannot contain more than {MAX_BATCH_ITEMS} items",
+            HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+        )
+    return [validate_ingest_item(item, f"body.items[{index}]") for index, item in enumerate(items)]
+
+
+def validate_themes(body: dict) -> List[Theme]:
+    items = body.get("themes")
+    if not isinstance(items, list):
+        raise ClientInputError("body.themes must be an array")
+
+    themes = []
+    for index, item in enumerate(items):
+        field = f"body.themes[{index}]"
+        if not isinstance(item, dict):
+            raise ClientInputError(f"{field} must be an object")
+
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ClientInputError(f"{field}.name is required")
+
+        confidence = item.get("confidence", 0.9)
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
+            raise ClientInputError(f"{field}.confidence must be a number between 0 and 1")
+
+        themes.append(Theme(name=name.strip(), confidence=float(confidence)))
+
+    return themes
+
+
+def create_note(item: dict) -> Note:
+    raw_content = item["raw_content"]
+    note = Note(
+        id=str(uuid4()),
+        raw_content=raw_content,
+        content_type=item["content_type"],
+        source_title=item["source_title"],
+        extracted_text=raw_content,
+        summary=f"Auto-summary: {raw_content[:120]}",
+        processing_status="complete",
+    )
+    NOTES[note.id] = note
+    return note
+
+
 class APIServer(BaseHTTPRequestHandler):
     def _read_json(self) -> dict:
-        content_len = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(content_len).decode("utf-8") if content_len > 0 else "{}"
-        return json.loads(raw)
+        raw_content_len = self.headers.get("Content-Length", "0")
+        try:
+            content_len = int(raw_content_len)
+        except ValueError as exc:
+            raise ClientInputError("Content-Length must be an integer") from exc
+
+        if content_len < 0:
+            raise ClientInputError("Content-Length cannot be negative")
+        if content_len > MAX_JSON_BODY_BYTES:
+            raise ClientInputError(
+                f"JSON body cannot exceed {MAX_JSON_BODY_BYTES} bytes",
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            )
+
+        raw = self.rfile.read(content_len) if content_len > 0 else b"{}"
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ClientInputError("Malformed JSON body") from exc
+
+        if not isinstance(payload, dict):
+            raise ClientInputError("JSON body must be an object")
+        return payload
+
+    def _client_error(self, error: ClientInputError) -> None:
+        json_response(self, error.status, {"detail": error.detail})
 
     def _not_found(self) -> None:
         json_response(self, HTTPStatus.NOT_FOUND, {"detail": "Not found"})
@@ -103,48 +216,29 @@ class APIServer(BaseHTTPRequestHandler):
         return self._not_found()
 
     def do_POST(self) -> None:  # noqa: N802
+        try:
+            self._handle_post()
+        except ClientInputError as error:
+            self._client_error(error)
+
+    def _handle_post(self) -> None:
         path = urlparse(self.path).path
 
         if path == "/api/notes/ingest":
-            body = self._read_json()
-            content_type = body.get("content_type")
-            if content_type not in {"url", "pdf", "image", "text"}:
-                return json_response(self, HTTPStatus.BAD_REQUEST, {"detail": "Invalid content_type"})
-
-            raw_content = body.get("raw_content")
-            if not raw_content:
-                return json_response(self, HTTPStatus.BAD_REQUEST, {"detail": "raw_content is required"})
-
-            note_id = str(uuid4())
-            note = Note(
-                id=note_id,
-                raw_content=raw_content,
-                content_type=content_type,
-                source_title=body.get("source_title"),
-                extracted_text=raw_content,
-                summary=f"Auto-summary: {raw_content[:120]}",
-                processing_status="complete",
+            item = validate_ingest_item(self._read_json())
+            note = create_note(item)
+            return json_response(
+                self,
+                HTTPStatus.ACCEPTED,
+                {"id": note.id, "processing_status": note.processing_status},
             )
-            NOTES[note_id] = note
-            return json_response(self, HTTPStatus.ACCEPTED, {"id": note_id, "processing_status": note.processing_status})
 
         if path == "/api/notes/ingest/batch":
-            body = self._read_json()
-            items = body.get("items", [])
+            items = validate_batch(self._read_json())
+            notes = [create_note(item) for item in items]
             results = []
-            for item in items:
-                note_id = str(uuid4())
-                note = Note(
-                    id=note_id,
-                    raw_content=item.get("raw_content", ""),
-                    content_type=item.get("content_type", "text"),
-                    source_title=item.get("source_title"),
-                    extracted_text=item.get("raw_content", ""),
-                    summary=f"Auto-summary: {item.get('raw_content', '')[:120]}",
-                    processing_status="complete",
-                )
-                NOTES[note_id] = note
-                results.append({"id": note_id, "processing_status": "complete"})
+            for note in notes:
+                results.append({"id": note.id, "processing_status": note.processing_status})
             return json_response(self, HTTPStatus.ACCEPTED, results)
 
         if path.startswith("/api/notes/") and path.endswith("/confirm-themes"):
@@ -152,8 +246,7 @@ class APIServer(BaseHTTPRequestHandler):
             note = NOTES.get(note_id)
             if not note:
                 return self._not_found()
-            body = self._read_json()
-            note.themes = [Theme(name=t["name"], confidence=t.get("confidence", 0.9)) for t in body.get("themes", [])]
+            note.themes = validate_themes(self._read_json())
             note.updated_at = now_iso()
             return json_response(self, HTTPStatus.OK, note_to_dict(note))
 
@@ -169,6 +262,12 @@ class APIServer(BaseHTTPRequestHandler):
         return self._not_found()
 
     def do_PATCH(self) -> None:  # noqa: N802
+        try:
+            self._handle_patch()
+        except ClientInputError as error:
+            self._client_error(error)
+
+    def _handle_patch(self) -> None:
         path = urlparse(self.path).path
         if path.startswith("/api/notes/"):
             note_id = path.split("/")[3]

@@ -41,13 +41,19 @@ curl -X POST http://127.0.0.1:8000/api/notes/ingest \
 ## Test
 
 ```bash
-pytest -q
+python -m unittest discover -s tests -v
 ```
+
+## Local-only safety boundary
+
+The runnable prototype intentionally binds to `127.0.0.1`. Keep it on loopback: do not expose it through `0.0.0.0`, a reverse proxy, a tunnel, or a hosted deployment.
+
+The target-state OpenAPI and database artifacts describe features the prototype does not yet enforce. Authentication, per-note authorization, and database row-level security policies are required before any network deployment.
 
 ## Prototype limitations
 
 - In-memory store only (data resets after restart)
-- No auth/RLS yet
+- No authentication, authorization, or RLS enforcement yet
 - No real OCR/scraping/LLM processing yet
 - No frontend yet
 
